@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TonePro - Audio Analysis</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #000;
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+        }
+        #ComposeTarget {
+            width: 100vw;
+            height: 100vh;
+        }
+        #rawMicProbe {
+            display: none;
+            position: fixed;
+            top: 8px;
+            left: 8px;
+            z-index: 30;
+            width: min(420px, calc(100vw - 16px));
+            padding: 10px;
+            background: rgba(0, 0, 0, 0.86);
+            border: 1px solid #3b3b3b;
+            color: #f5f5f5;
+            font-size: 12px;
+            line-height: 1.35;
+        }
+        #rawMicProbe summary {
+            cursor: pointer;
+            color: #7dff7d;
+            font-weight: bold;
+            margin-bottom: 8px;
+        }
+        #rawMicProbe button {
+            margin-right: 6px;
+            padding: 4px 8px;
+        }
+        #rawMicDevice {
+            display: block;
+            width: 100%;
+            margin: 8px 0;
+            padding: 4px;
+        }
+        #rawMicProbeOutput,
+        #toneProMicProbeOutput {
+            margin-top: 6px;
+            white-space: pre-wrap;
+            font-family: Consolas, monospace;
+        }
+        #toneProMicProbeOutput {
+            padding-top: 6px;
+            border-top: 1px solid #3b3b3b;
+            color: #7dff7d;
+        }
+        #bootStatus {
+            display: none;
+            position: fixed;
+            top: 12px;
+            left: 12px;
+            right: 12px;
+            z-index: 20;
+            padding: 12px;
+            background: rgba(25, 0, 0, 0.92);
+            border: 1px solid #b83b3b;
+            color: #fff;
+            font: 13px/1.4 Consolas, monospace;
+            white-space: pre-wrap;
+        }
+    </style>
+</head>
+<body>
+    <div id="bootStatus"></div>
+    <details id="rawMicProbe" open>
+        <summary>Microphone Path Probe</summary>
+        <button id="rawMicStart">Raw Default</button>
+        <button id="rawMicTonePro">Raw TonePro Constraints</button>
+        <button id="rawMicRefresh">Refresh Inputs</button>
+        <select id="rawMicDevice">
+            <option value="">Default microphone</option>
+        </select>
+        <button id="rawMicSelected">Raw Selected Input</button>
+        <button id="rawMicRecord">Record 3 Seconds</button>
+        <button id="rawMicStop">Stop Raw</button>
+        <audio id="rawMicPlayback" controls></audio>
+        <div id="rawMicProbeOutput">Raw browser mic probe idle. Use this before Start Mic.</div>
+        <div id="toneProMicProbeOutput">TonePro path has not started.</div>
+    </details>
+    <canvas id="ComposeTarget"></canvas>
+    <script>
+        (() => {
+            const bootStatus = document.getElementById('bootStatus');
+            const showBootError = (message) => {
+                bootStatus.style.display = 'block';
+                bootStatus.textContent = message;
+            };
+
+            window.addEventListener('error', (event) => {
+                showBootError(
+                    'TonePro failed to start.\n\n' +
+                    (event.message || 'Unknown script error') + '\n' +
+                    (event.filename ? event.filename + ':' + event.lineno + ':' + event.colno : '')
+                );
+            });
+
+            window.addEventListener('unhandledrejection', (event) => {
+                showBootError(
+                    'TonePro failed to start.\n\n' +
+                    (event.reason && event.reason.stack ? event.reason.stack : String(event.reason))
+                );
+            });
+
+            window.toneProShowBootError = showBootError;
+
+            if (!WebAssembly.instantiateStreaming) return;
+
+            const nativeInstantiateStreaming = WebAssembly.instantiateStreaming.bind(WebAssembly);
+            WebAssembly.instantiateStreaming = async (source, importObject) => {
+                const response = await source;
+                const fallbackResponse = response.clone();
+                try {
+                    return await nativeInstantiateStreaming(response, importObject);
+                } catch (error) {
+                    if (!fallbackResponse.ok) {
+                        throw new Error('Could not load ' + fallbackResponse.url + ': HTTP ' + fallbackResponse.status);
+                    }
+                    const bytes = await fallbackResponse.arrayBuffer();
+                    return WebAssembly.instantiate(bytes, importObject);
+                }
+            };
+        })();
+    </script>
+    <script>
+        (() => {
+            const output = document.getElementById('rawMicProbeOutput');
+            const toneProOutput = document.getElementById('toneProMicProbeOutput');
+            const startButton = document.getElementById('rawMicStart');
+            const toneProButton = document.getElementById('rawMicTonePro');
+            const refreshButton = document.getElementById('rawMicRefresh');
+            const selectedButton = document.getElementById('rawMicSelected');
+            const recordButton = document.getElementById('rawMicRecord');
+            const deviceSelect = document.getElementById('rawMicDevice');
+            const stopButton = document.getElementById('rawMicStop');
+            const playback = document.getElementById('rawMicPlayback');
+            let stream = null;
+            let context = null;
+            let analyser = null;
+            let silentGain = null;
+            let timer = null;
+            let toneProTimer = null;
+
+            function updateToneProProbe() {
+                const contextState = window.toneProAudioContext
+                    ? window.toneProAudioContext.state
+                    : 'not created';
+                const track = window.toneProStream
+                    ? window.toneProStream.getAudioTracks()[0]
+                    : null;
+                const trackState = track
+                    ? track.readyState + (track.muted ? ' muted' : '')
+                    : 'not acquired';
+
+                toneProOutput.textContent =
+                    'TONEPRO PATH\n' +
+                    'status: ' + (window.toneProAudioStatus || 'Idle') + '\n' +
+                    'context: ' + contextState + '\n' +
+                    'track: ' + trackState + '\n' +
+                    'callbacks: ' + (window.toneProProcessCount || 0) + '\n' +
+                    'buffer: ' + (window.toneProAudioBuffer ? window.toneProAudioBuffer.length : 0) + '\n' +
+                    'samples written/read: ' + (window.toneProSamplesWritten || 0) +
+                    ' / ' + (window.toneProSamplesRead || 0) + '\n' +
+                    'rms: ' + Number(window.toneProAudioLevel || 0).toFixed(6) + '\n' +
+                    'error: ' + (window.toneProAudioError || '--');
+            }
+
+            toneProTimer = setInterval(updateToneProProbe, 250);
+            updateToneProProbe();
+
+            function write(message) {
+                output.textContent = message;
+            }
+
+            async function refreshInputs() {
+                try {
+                    const devices = await navigator.mediaDevices.enumerateDevices();
+                    const inputs = devices.filter(device => device.kind === 'audioinput');
+                    const selectedId = deviceSelect.value;
+                    deviceSelect.replaceChildren();
+                    deviceSelect.add(new Option('Default microphone', ''));
+                    inputs.forEach((device, index) => {
+                        deviceSelect.add(new Option(
+                            device.label || ('Microphone ' + (index + 1)),
+                            device.deviceId
+                        ));
+                    });
+                    if ([...deviceSelect.options].some(option => option.value === selectedId)) {
+                        deviceSelect.value = selectedId;
+                    }
+                    return inputs;
+                } catch (error) {
+                    write('Could not enumerate microphone inputs: ' + error);
+                    return [];
+                }
+            }
+
+            function stopRawProbe() {
+                if (timer) {
+                    clearInterval(timer);
+                    timer = null;
+                }
+                if (stream) {
+                    stream.getTracks().forEach(track => track.stop());
+                    stream = null;
+                }
+                if (context) {
+                    context.close();
+                    context = null;
+                }
+                analyser = null;
+                silentGain = null;
+                write('Raw browser mic probe stopped.');
+            }
+
+            async function startRawProbe(modeLabel, constraints) {
+                stopRawProbe();
+                context = new (window.AudioContext || window.webkitAudioContext)();
+                const resumePromise = context.resume();
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    const source = context.createMediaStreamSource(stream);
+                    analyser = context.createAnalyser();
+                    analyser.fftSize = 2048;
+                    source.connect(analyser);
+                    silentGain = context.createGain();
+                    silentGain.gain.value = 0;
+                    analyser.connect(silentGain);
+                    silentGain.connect(context.destination);
+                    await resumePromise;
+                    await context.resume();
+
+                    const samples = new Float32Array(analyser.fftSize);
+                    const track = stream.getAudioTracks()[0];
+                    const settings = track ? track.getSettings() : {};
+                    const deviceLabel = track && track.label ? track.label : 'unlabeled input';
+                    const inputs = await refreshInputs();
+
+                    timer = setInterval(() => {
+                        analyser.getFloatTimeDomainData(samples);
+                        let sumSquares = 0;
+                        let peak = 0;
+                        let min = 1;
+                        let max = -1;
+                        let crossings = 0;
+                        let changed = 0;
+                        let previousSign = 0;
+
+                        for (let i = 0; i < samples.length; i++) {
+                            const sample = samples[i];
+                            const abs = Math.abs(sample);
+                            sumSquares += sample * sample;
+                            if (abs > peak) peak = abs;
+                            if (sample < min) min = sample;
+                            if (sample > max) max = sample;
+                            const sign = sample > 0 ? 1 : sample < 0 ? -1 : 0;
+                            if (sign !== 0) {
+                                if (previousSign !== 0 && sign !== previousSign) crossings++;
+                                previousSign = sign;
+                            }
+                            if (i > 0 && sample !== samples[i - 1]) changed++;
+                        }
+
+                        const rms = Math.sqrt(sumSquares / samples.length);
+                        const dbfs = rms > 0 ? 20 * Math.log10(rms) : -Infinity;
+                        write(
+                            modeLabel + '\n' +
+                            'device: ' + deviceLabel + '\n' +
+                            'deviceId: ' + (settings.deviceId || 'not reported') + '\n' +
+                            'available inputs: ' + inputs.length + '\n' +
+                            'context state: ' + context.state + '\n' +
+                            'context sampleRate: ' + context.sampleRate + ' Hz\n' +
+                            'track state: ' + (track ? track.readyState : 'missing') + '\n' +
+                            'track enabled/muted: ' + (track ? track.enabled + ' / ' + track.muted : 'n/a') + '\n' +
+                            'track sampleRate: ' + (settings.sampleRate || 'not reported') + '\n' +
+                            'track channelCount: ' + (settings.channelCount || 'not reported') + '\n' +
+                            'rms: ' + rms.toExponential(9) + ' (' + dbfs.toFixed(1) + ' dBFS)\n' +
+                            'peak: ' + peak.toExponential(9) + '\n' +
+                            'min/max: ' + min.toFixed(6) + ' / ' + max.toFixed(6) + '\n' +
+                            'changed samples: ' + changed + ' / ' + (samples.length - 1) + '\n' +
+                            'zero crossings: ' + crossings
+                        );
+                    }, 250);
+                } catch (error) {
+                    if (context) {
+                        context.close();
+                        context = null;
+                    }
+                    write('Raw browser mic probe failed: ' + (error && error.name ? error.name + ': ' + error.message : String(error)));
+                }
+            }
+
+            startButton.addEventListener('click', () => startRawProbe(
+                'RAW getUserMedia({ audio: true })',
+                { audio: true }
+            ));
+            toneProButton.addEventListener('click', () => startRawProbe(
+                'RAW TonePro constraints',
+                {
+                    audio: {
+                        sampleRate: 44100,
+                        channelCount: 1,
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false
+                    }
+                }
+            ));
+            refreshButton.addEventListener('click', refreshInputs);
+            selectedButton.addEventListener('click', () => {
+                const deviceId = deviceSelect.value;
+                startRawProbe(
+                    deviceId ? 'RAW selected exact input' : 'RAW selected default input',
+                    {
+                        audio: deviceId
+                            ? { deviceId: { exact: deviceId } }
+                            : true
+                    }
+                );
+            });
+            recordButton.addEventListener('click', () => {
+                if (!stream) {
+                    write('Start a raw microphone probe before recording.');
+                    return;
+                }
+                if (!window.MediaRecorder) {
+                    write('MediaRecorder is unavailable in this browser.');
+                    return;
+                }
+
+                const chunks = [];
+                const recorder = new MediaRecorder(stream);
+                recorder.ondataavailable = event => {
+                    if (event.data && event.data.size > 0) chunks.push(event.data);
+                };
+                recorder.onstop = () => {
+                    const blob = new Blob(chunks, { type: recorder.mimeType });
+                    if (playback.src) URL.revokeObjectURL(playback.src);
+                    playback.src = URL.createObjectURL(blob);
+                    write(
+                        'Browser-native recording complete.\n' +
+                        'type: ' + (recorder.mimeType || 'browser default') + '\n' +
+                        'size: ' + blob.size + ' bytes\n' +
+                        'Play it below. Audible input means the MediaStream is valid and the Web Audio path is failing.'
+                    );
+                };
+                recorder.start();
+                write('Recording the current raw microphone stream for 3 seconds...');
+                setTimeout(() => recorder.stop(), 3000);
+            });
+            stopButton.addEventListener('click', stopRawProbe);
+            refreshInputs();
+        })();
+    </script>
+    <script src="tonepro.js?v=20260614-3" onerror="window.toneProShowBootError && window.toneProShowBootError('Could not load tonepro.js. Check that tonepro.js was uploaded and is served with HTTP 200.')"></script>
+</body>
+</html>
